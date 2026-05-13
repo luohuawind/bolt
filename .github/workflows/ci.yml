@@ -1,0 +1,226 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        go-version: ['1.25', '1.26']
+
+    steps:
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+    - name: Set up Go
+      uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+      with:
+        go-version: ${{ matrix.go-version }}
+
+    - name: Cache Go modules
+      uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/go/pkg/mod
+        key: ${{ runner.os }}-go-${{ matrix.go-version }}-${{ hashFiles('**/go.sum') }}
+        restore-keys: |
+          ${{ runner.os }}-go-${{ matrix.go-version }}-
+
+    - name: Download dependencies
+      run: go mod download
+
+    - name: Verify dependencies
+      run: go mod verify
+
+    # Restrict tests to the library package; the examples/ subtree
+    # contains demo apps (some with go.mod, some without) that drag
+    # coverage to ~42% and aren't part of the public API surface we
+    # gate on.
+    - name: Run tests
+      run: go test -v -race -short -coverprofile=coverage.out $(go list ./... | grep -v '/examples/')
+
+    - name: Run tests with count flag (detect flaky tests)
+      run: go test -v -short -count=5 $(go list ./... | grep -v '/examples/')
+
+    # Coverage gate + badge refresh via coverctl (replaces Codecov).
+    # The .coverctl.yaml policy enforces minimums per domain; the
+    # generated SVG lives in assets/ and is referenced from README +
+    # the GH Pages landing.
+    - name: Install coverctl
+      if: matrix.go-version == '1.25'
+      run: go install github.com/felixgeelhaar/coverctl/cmd/coverctl@latest
+      env:
+        GOTOOLCHAIN: auto
+
+    - name: Coverctl gate
+      if: matrix.go-version == '1.25'
+      run: |
+        mkdir -p .cover
+        cp coverage.out .cover/coverage.out
+        coverctl check --from-profile --profile .cover/coverage.out
+
+    - name: Refresh coverage badge (push to main only)
+      if: matrix.go-version == '1.25' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      run: |
+        coverctl badge -p .cover/coverage.out -o assets/badge-coverage.svg --label coverage
+        if ! git diff --quiet assets/badge-coverage.svg; then
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git add assets/badge-coverage.svg
+          git commit -m "ci(badge): refresh coverage badge [skip ci]"
+          git push origin HEAD:main || echo "::warning::badge push blocked by branch protection"
+        fi
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+    - name: Set up Go
+      uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+      with:
+        go-version: '1.25'
+
+    - name: golangci-lint
+      uses: golangci/golangci-lint-action@1e7e51e771db61008b38414a730f564565cf7c20 # v9.2.0
+      with:
+        version: latest
+        args: --timeout=5m
+
+  examples:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+    - name: Set up Go
+      uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+      with:
+        go-version: '1.25'
+
+    - name: Download dependencies
+      run: go mod download
+
+    - name: Compile all examples (strict)
+      run: |
+        # Build every example module. Any failure outside the documented
+        # skip list fails the job — prevents flagship examples (e.g. OTel)
+        # from regressing into a broken state.
+        skip_dirs=(
+          "examples/microservices/grpc-interceptors"  # requires proto generation
+        )
+        is_skipped() {
+          local target="$1"
+          for s in "${skip_dirs[@]}"; do
+            if [[ "$target" == "$s" ]]; then return 0; fi
+          done
+          return 1
+        }
+        failed=0
+        while IFS= read -r modfile; do
+          dir="$(dirname "$modfile")"
+          if is_skipped "$dir"; then
+            echo "::notice::Skipping $dir (in skip list)"
+            continue
+          fi
+          echo "::group::Building $dir"
+          if ! (cd "$dir" && go mod tidy && go build ./...); then
+            echo "::error::Build failed in $dir"
+            failed=1
+          fi
+          echo "::endgroup::"
+        done < <(find examples -name go.mod -type f)
+        exit $failed
+
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+    - name: Set up Go
+      uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+      with:
+        go-version: '1.25'
+
+    - name: Download dependencies
+      run: go mod download
+
+    - name: Run benchmarks
+      run: |
+        # Run benchmarks with build tags and capture output
+        if go test -bench=. -benchmem -count=3 -tags=bench > benchmark.txt 2>&1; then
+          echo "Benchmarks completed successfully"
+          cat benchmark.txt
+        else
+          echo "Benchmarks failed, running without tags as fallback"
+          go test -bench=. -benchmem -count=3 > benchmark.txt 2>&1 || true
+          cat benchmark.txt
+        fi
+
+    - name: Upload benchmark results
+      if: hashFiles('benchmark.txt') != ''
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: benchmark-results
+        path: benchmark.txt
+        retention-days: 30
+
+  cross-platform:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        go-version: ['1.25']
+
+    steps:
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+    - name: Set up Go
+      uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+      with:
+        go-version: ${{ matrix.go-version }}
+
+    - name: Run tests
+      run: go test -v -short ./...
+
+    - name: Build
+      run: go build -v ./...
+
+  security:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+    - name: Set up Go
+      uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+      with:
+        go-version: '1.25'
+
+    - name: Install gosec
+      run: go install github.com/securego/gosec/v2/cmd/gosec@v2.22.11
+      env:
+        GOTOOLCHAIN: auto
+
+    - name: Run Gosec Security Scanner
+      run: |
+        gosec -fmt sarif -out results.sarif \
+          -exclude-dir=examples \
+          -exclude-dir=benchmark \
+          -exclude-dir=migrate \
+          -exclude-dir=infrastructure \
+          -exclude-dir=vendor \
+          ./...
+
+    - name: Upload SARIF file
+      if: always() && hashFiles('results.sarif') != ''
+      uses: github/codeql-action/upload-sarif@c10b8064de6f491fea524254123dbe5e09572f13 # v3
+      with:
+        sarif_file: results.sarif
